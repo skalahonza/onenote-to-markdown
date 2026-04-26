@@ -19,10 +19,49 @@ import argparse
 import base64
 import re
 import sys
+import time
 from pathlib import Path
 from html.parser import HTMLParser
 
 import requests
+from requests.exceptions import ConnectionError, ReadTimeout, Timeout
+
+# =========================================================================
+#  HTTP retry helper
+# =========================================================================
+
+RETRY_EXCEPTIONS = (ReadTimeout, Timeout, ConnectionError)
+MAX_RETRIES = 5
+BASE_BACKOFF = 2.0  # seconds; doubled each attempt
+REQUEST_TIMEOUT = 60  # seconds per attempt
+
+
+def request_with_retry(method: str, url: str, **kwargs) -> requests.Response:
+    """GET/POST with exponential backoff on transient network errors and 5xx / 429."""
+    kwargs.setdefault("timeout", REQUEST_TIMEOUT)
+    last_exc: Exception | None = None
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            r = requests.request(method, url, **kwargs)
+            if r.status_code in (429, 500, 502, 503, 504) and attempt < MAX_RETRIES:
+                retry_after = r.headers.get("Retry-After")
+                delay = float(retry_after) if retry_after else BASE_BACKOFF * (2 ** (attempt - 1))
+                print(f"    ⚠ HTTP {r.status_code} on {url} — retry {attempt}/{MAX_RETRIES - 1} in {delay:.1f}s",
+                      file=sys.stderr)
+                time.sleep(delay)
+                continue
+            r.raise_for_status()
+            return r
+        except RETRY_EXCEPTIONS as e:
+            last_exc = e
+            if attempt >= MAX_RETRIES:
+                break
+            delay = BASE_BACKOFF * (2 ** (attempt - 1))
+            print(f"    ⚠ {type(e).__name__} on {url} — retry {attempt}/{MAX_RETRIES - 1} in {delay:.1f}s",
+                  file=sys.stderr)
+            time.sleep(delay)
+    assert last_exc is not None
+    raise last_exc
 
 # =========================================================================
 #  HTML ➜ Markdown converter tailored for OneNote's HTML dialect
@@ -327,17 +366,16 @@ class OneNoteHTMLToMarkdown(HTMLParser):
         # Remote URL — fetch with the Graph token and inline as base64.
         if self.auth_token:
             try:
-                r = requests.get(
+                r = request_with_retry(
+                    "GET",
                     src,
                     headers={"Authorization": f"Bearer {self.auth_token}"},
-                    timeout=30,
                 )
-                r.raise_for_status()
                 mime = r.headers.get("Content-Type", "image/png").split(";")[0].strip()
                 b64 = base64.b64encode(r.content).decode("ascii")
                 return f"![{alt}](data:{mime};base64,{b64})"
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"    ⚠ image fetch failed for {src}: {e}", file=sys.stderr)
 
         return f"![{alt}]({src})"
 
@@ -361,8 +399,7 @@ GRAPH_BASE = "https://graph.microsoft.com/v1.0"
 
 def graph_get(endpoint: str, token: str, params: dict | None = None) -> dict | str:
     headers = {"Authorization": f"Bearer {token}"}
-    r = requests.get(f"{GRAPH_BASE}{endpoint}", headers=headers, params=params, timeout=30)
-    r.raise_for_status()
+    r = request_with_retry("GET", f"{GRAPH_BASE}{endpoint}", headers=headers, params=params)
     ct = r.headers.get("Content-Type", "")
     if "json" in ct:
         return r.json()
